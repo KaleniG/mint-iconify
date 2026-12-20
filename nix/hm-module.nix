@@ -78,7 +78,8 @@ let
   appList = pkgs.writeText "mint-app-list" (lib.concatStrings (lib.mapAttrsToList appLine cfg.apps));
 
   mintTheme = if cfg.accent == "" then "Mint-Y" else "Mint-Y-${cfg.accent}";
-  mintY = "${cfg.package.passthru.mint-y-icons or pkgs.mint-y-icons}/share/icons/Mint-Y";
+  mintYIcons = cfg.package.passthru.mint-y-icons or pkgs.mint-y-icons;
+  mintY = "${mintYIcons}/share/icons/Mint-Y";
   aliases = lib.filterAttrs (_: a: a.alias != null) cfg.apps;
 
   aliasTheme = pkgs.runCommand "mint-aliases" { } ''
@@ -171,7 +172,9 @@ in
         "styles \"color\" and \"tinted\" need a tile colour")
     ];
 
-    home.packages = [ cfg.package ];
+    # Mint-Y itself: Mint-Custom and Mint-Aliases inherit Mint-Y-<accent> / Mint-Y,
+    # so without it every icon that is not redrawn falls back to Adwaita.
+    home.packages = [ cfg.package mintYIcons ];
 
     xdg.dataFile."icons/Mint-Aliases".source = aliasTheme;
 
