@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+# mint-iconify: draw an app icon in the Linux Mint (Mint-Y) app style.
+#
+# usage: mint-iconify [options] SOURCE OUT.png [SIZE]
+#
+#   --style original|color|tinted   (default: original)
+#       original  as Mint would: logos on Mint's light tile; a Mint icon is copied as-is
+#       color     the artwork keeps its own colors, the tile gets --tile
+#       tinted    tile --tile, artwork repainted in two tones ending at --glyph
+#   --tile '#rrggbb'    tile (background) color (color / tinted). Drawn as Mint does:
+#                       a vertical gradient, lighter at the top, darker at the bottom.
+#   --tile '#top:#bottom'  the same with your own two gradient ends (like Mint's
+#                       Steam or Firefox tiles, which change hue top to bottom)
+#   --glyph '#rrggbb'   light tone of the artwork    (tinted; default white)
+#   --mint              SOURCE is a Mint-Y icon: keep its tile shape and symbol and
+#                       only swap the colors (to restyle real Mint icons)
+#   --silhouette        flatten the artwork to one color (white, or --glyph);
+#                       only for simple shapes, a logo with its own background becomes a blob
+#   --knockout '#rrggbb'  remove this color from the artwork first (its own round or
+#                       square background), so the symbol sits straight on the tile
+#                       as in Mint's icons. Use the logo's exact background color.
+#   --bleed             the artwork fills the WHOLE tile (cropped to it) instead of
+#                       sitting in its middle: for logos that bring their own square
+#                       background. --tile shows only where the artwork is see-through
+#   --recolor '#rrggbb' with --mint --style original: repaint the colored parts of a
+#                       Mint icon (a folder, ...) in this color, darker parts darker;
+#                       white and grey parts (the paper in a folder) stay as they are
+#
+# Without --mint the tile outline (rounded square + soft black shadow) is cut out
+# of a real Mint-Y icon ($MINT_TEMPLATE), so the result lines up with stock icons.
+# Mint draws every size by hand (at 64px the tile fills 60 of the 64 pixels and has
+# a crisp dark rim; at 256 only 220 of 256), so the icon is drawn at the template's
+# own size: by default Mint-Y's icon at SIZE ($MINT_Y/apps/SIZE), else its 256px one.
+set -euo pipefail
+
+style=original tile="" glyph="" mint="" silhouette="" bleed="" recolor="" knockout=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --style) style="$2"; shift 2 ;;
+    --tile) tile="$2"; shift 2 ;;
+    --glyph) glyph="$2"; shift 2 ;;
+    --mint) mint=1; shift ;;
+    --silhouette) silhouette=1; shift ;;
+    --bleed) bleed=1; shift ;;
+    --recolor) recolor="$2"; shift 2 ;;
+    --knockout) knockout="$2"; shift 2 ;;
+    -h|--help) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) echo "mint-iconify: unknown option $1" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+[ $# -ge 2 ] || { echo "usage: mint-iconify [--style original|color|tinted] [--tile HEX[:HEX]] [--glyph HEX] [--mint] [--silhouette] [--knockout HEX] [--bleed] [--recolor HEX] SOURCE OUT.png [SIZE]" >&2; exit 2; }
+src="$1" out="$2" size="${3:-256}"
+case "$style" in original|color|tinted) ;; *) echo "mint-iconify: --style must be original, color or tinted" >&2; exit 2 ;; esac
+if [ "$style" != original ] && [ -z "$tile" ]; then echo "mint-iconify: --style $style needs --tile" >&2; exit 2; fi
+glyph="${glyph:-#ffffff}"
+if [ -n "$recolor" ] && { [ -z "$mint" ] || [ "$style" != original ]; }; then
+  echo "mint-iconify: --recolor works on a Mint icon (--mint) in --style original" >&2; exit 2
+fi
+if [ -n "$bleed" ] && { [ -n "$mint" ] || [ "$style" = original ]; }; then
+  echo "mint-iconify: --bleed is for non-Mint artwork in --style color or tinted" >&2; exit 2
+fi
+if [ -n "$knockout" ] && [ -n "$mint" ]; then
+  echo "mint-iconify: --knockout is for non-Mint artwork (a Mint icon is split from its tile already)" >&2; exit 2
+fi
+if [ -z "${MINT_TEMPLATE:-}" ]; then
+  : "${MINT_Y:?MINT_Y must point at the Mint-Y theme (or set MINT_TEMPLATE)}"
+  MINT_TEMPLATE="$MINT_Y/apps/$size/vlc.png"
+  [ -e "$MINT_TEMPLATE" ] || MINT_TEMPLATE="$MINT_Y/apps/256/vlc.png"
+fi
+
+# Mint's light tile, for other apps' logos in the original style.
+[ "$style" = original ] && tile="#f2f2f2"
+# The tile's main color: the single one given, or the middle of the two ends.
+case "$tile" in
+  *:*) base="$(magick xc:"${tile%%:*}" xc:"${tile#*:}" -compose blend -define compose:args=50 -composite -format '%[pixel:p{0,0}]' info:)" ;;
+  *) base="$tile" ;;
+esac
+
+# Keep the glyph readable: one about as light as the tile (some palette entries
+# use a single color for both) becomes white on dark tiles, near-black on light ones.
+lt="$(magick xc:"$base" -format '%[fx:luminance]' info:)"
+lg="$(magick xc:"$glyph" -format '%[fx:luminance]' info:)"
+case "$(magick xc: -format "%[fx:abs($lt-$lg) < 0.3 ? ($lt < 0.5 ? 1 : 2) : 0]" info:)" in
+  1) glyph="#ffffff" ;;
+  2) glyph="#1e1e1e" ;;
+esac
+
+tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+# Drawn at the template's own size, so its rim stays pixel-sharp.
+S="$(magick identify -format '%w' "$MINT_TEMPLATE")"
+
+# ── The Mint tile ─────────────────────────────────────────────────────────
+# Mint-Y tiles are a plain vertical gradient, ~8% lighter at the top than at the
+# bottom (vlc, mintupdate, YouTube...). A single color is spread 6% lighter / 6%
+# darker around it (HSL lightness, so dark tiles get a visible gradient too, not
+# just a darker black); two colors are used as given.
+shade() {
+  magick xc:"$1" -colorspace HSL -channel B -evaluate "$2" "$3" -clamp +channel -colorspace sRGB \
+    -format '%[pixel:p{0,0}]' info:
+}
+fill() {
+  local top bot
+  case "$1" in
+    *:*) top="${1%%:*}" bot="${1#*:}" ;;
+    *) top="$(shade "$1" add 6%)" bot="$(shade "$1" subtract 6%)" ;;
+  esac
+  magick -size ${S}x${S} gradient:"$top"-"$bot" "png32:$2"
+}
+
+# From the template: shape.png = how much of each pixel is tile (white = all of
+# it), shadow.png = Mint's soft BLACK drop shadow around/below it. The template's
+# tile is bright and its shadow black, so on the rim a pixel's tile share is its
+# alpha times its brightness (clamped): that separates the two even where they
+# blend. Fully opaque pixels are all tile (so the template's own symbol and its
+# shading don't leak in).
+magick "$MINT_TEMPLATE" -resize ${S}x${S}\! \
+  \( -clone 0 -alpha extract \) \( -clone 0 -alpha off -separate -evaluate-sequence max \) \
+  \( -clone 1,2 -compose multiply -composite -evaluate multiply 1.18 -clamp \) \
+  \( -clone 1 -threshold 99% \) -delete 0-2 -compose lighten -composite "png24:$tmp/shape.png"
+magick "$MINT_TEMPLATE" -resize ${S}x${S}\! -fill black -colorize 100 "png32:$tmp/shadow.png"
+read -r bw bh bx by < <(magick "$tmp/shape.png" -threshold 50% -format '%@\n' info: | tr 'x+' '  ')
+
+# Puts the finished icon together: shadow, gradient tile, then the artwork
+# ($2: a full S×S canvas, clipped to the tile). With $3 = 1 the artwork casts
+# the faint shadow Mint's white symbols have along their lower edge.
+assemble() {
+  local fillf="$1" art="$2" glow="${3:-0}"
+  magick "$art" \( +clone -alpha extract "$tmp/shape.png" -compose multiply -composite \) \
+    -alpha off -compose copy-opacity -composite "png32:$tmp/artc.png"
+  magick "$fillf" "$tmp/shape.png" -alpha off -compose copy-opacity -composite "png32:$tmp/tile.png"
+  magick "$tmp/shadow.png" "$tmp/tile.png" -compose over -composite "png32:$tmp/base.png"
+  if [ "$glow" = 1 ]; then
+    magick "$tmp/artc.png" -alpha extract -roll +0+$(( (S * 2 + 128) / 256 )) -blur 0x"$(magick xc: -format "%[fx:1.2*$S/256]" info:)" -evaluate multiply 0.28 \
+      "$tmp/shape.png" -compose multiply -composite "png24:$tmp/sha.png"
+    magick -size ${S}x${S} xc:black "$tmp/sha.png" -alpha off -compose copy-opacity -composite \
+      "png32:$tmp/symshadow.png"
+    magick "$tmp/base.png" "$tmp/symshadow.png" -compose over -composite "png32:$tmp/base.png"
+  fi
+  magick "$tmp/base.png" "$tmp/artc.png" -compose over -composite \
+    -resize "${size}x${size}" "png32:$out"
+}
+
+# Two-tone repaint (tinted): dark parts -> a tone between tile and glyph, light parts -> glyph.
+tint() {
+  local dark; dark="$(magick xc:"$base" xc:"$glyph" -compose blend -define compose:args=40 -composite -format '%[pixel:p{0,0}]' info:)"
+  magick "$1" \( -clone 0 -alpha extract \) \( -clone 0 -alpha off -colorspace gray +level-colors "$dark","$glyph" \) \
+    -delete 0 +swap -alpha off -compose copy-opacity -composite "png32:$1"
+}
+
+# Removes $knockout from $1: how far each pixel is from that color decides how
+# much of it is kept (anti-aliased edges partly), and that color is un-blended
+# out of the edges so no rim of it is left. Colors very close to it go entirely,
+# so a background with a slight gradient or compression noise leaves no haze
+# (give its middle color).
+knockout_color() {
+  magick "$1" -alpha off \( +clone -fill "$knockout" -colorize 100 \) -compose difference -composite \
+    -fx 'min(1, max(0, sqrt(r*r+g*g+b*b) - 0.1) / 0.35)' -colorspace gray "png24:$tmp/kcov.png"
+  magick "$1" -alpha off \( +clone -fill "$knockout" -colorize 100 \) "$tmp/kcov.png" \
+    -fx 'cv=u[2].r; cv<0.02 ? 0 : min(1,max(0,(u[0]-(1-cv)*u[1])/cv))' "png24:$tmp/kcol.png"
+  magick "$tmp/kcov.png" \( "$1" -alpha extract \) -compose multiply -composite "png24:$tmp/ka.png"
+  magick "$tmp/kcol.png" "$tmp/ka.png" -alpha off -compose copy-opacity -composite "png32:$1"
+}
+
+# Repaint the colored parts of $1 in $recolor. How colored a pixel is (its
+# saturation) decides how much it changes, so white/grey parts and the soft edges
+# between them stay clean. Shading is kept: each pixel gets $recolor scaled by its
+# lightness relative to the icon's main color (so a folder's back stays darker).
+recolor_icon() {
+  local mask="$tmp/satmask.png" ref
+  magick "$1" -alpha off -colorspace HSL -channel G -separate +channel -level 5%,35% "png24:$mask"
+  # Main color's lightness = average lightness of the colored pixels.
+  ref="$(magick "$1" -alpha off -colorspace gray "$mask" -compose multiply -composite -format '%[fx:mean]' info:)"
+  ref="$(magick "$mask" -format "%[fx:max(0.01, $ref / max(mean, 0.0001))]" info:)"
+  magick "$1" -alpha off \
+    \( +clone -colorspace gray -colorspace sRGB -evaluate multiply "$(magick xc: -format "%[fx:1/$ref]" info:)" \
+       \( +clone -fill "$recolor" -colorize 100 \) -compose multiply -composite \) \
+    "$mask" -compose over -composite \
+    \( "$1" -alpha extract \) -alpha off -compose copy-opacity -composite "png32:$1"
+}
+
+if [ -n "$mint" ]; then
+  # ── Restyle a real Mint icon: split it into tile and symbol ──
+  magick -background none "$src" -resize ${S}x${S} "png32:$tmp/icon.png"
+  if [ "$style" = original ]; then
+    [ -n "$recolor" ] && recolor_icon "$tmp/icon.png"
+    magick "$tmp/icon.png" -resize "${size}x${size}" "png32:$out"; exit 0
+  fi
+  # The tile alone: Mint tiles are a plain vertical gradient that runs right up
+  # to the edge, so it is read at two heights just inside the left edge (where no
+  # symbol reaches; Firefox's fox spans ~80% of the tile) and extrapolated.
+  read -r mw mh mx my < <(magick "$tmp/icon.png" -alpha extract -threshold 50% -format '%@\n' info: | tr 'x+' '  ')
+  x=$(( mx + mw * 3 / 100 )); y1=$(( my + mh / 4 )); y2=$(( my + mh * 3 / 4 ))
+  magick "$tmp/icon.png" -alpha off \
+    -fx "p{$x,$y1} + (p{$x,$y2} - p{$x,$y1}) * (j - $y1) / $(( y2 - y1 ))" "png24:$tmp/tilecol.png"
+  # Symbol coverage = how far each pixel is from the tile color (anti-aliased
+  # edges get partial coverage), then un-blend the old tile out of those edges.
+  magick "$tmp/icon.png" -alpha off "$tmp/tilecol.png" -compose difference -composite \
+    -fx 'min(1, sqrt(r*r+g*g+b*b)/0.5)' -colorspace gray "png24:$tmp/cov.png"
+  magick "$tmp/icon.png" -alpha off "$tmp/tilecol.png" "$tmp/cov.png" \
+    -fx 'cv=u[2].r; cv<0.02 ? 0 : min(1,max(0,(u[0]-(1-cv)*u[1])/cv))' "png24:$tmp/symcol.png"
+  magick "$tmp/cov.png" \( "$tmp/icon.png" -alpha extract \) -compose multiply -composite "png24:$tmp/symalpha.png"
+  magick "$tmp/symcol.png" "$tmp/symalpha.png" -alpha off -compose copy-opacity -composite "png32:$tmp/art.png"
+  [ "$style" = tinted ] && tint "$tmp/art.png"
+  fill "$tile" "$tmp/fill.png"
+  assemble "$tmp/fill.png" "$tmp/art.png" 0
+  exit 0
+fi
+
+# ── Any other icon: its artwork on a Mint tile ──
+# Largest frame (ICO / multi-size files), rendered large, its own background
+# knocked out if asked, then transparent borders trimmed.
+frame="$(magick identify -format '%w %p\n' "$src" | sort -k1,1nr | head -n1 | cut -d' ' -f2)"
+magick -density 384 -background none "${src}[$frame]" -alpha set "png32:$tmp/raw.png"
+[ -n "$knockout" ] && knockout_color "$tmp/raw.png"
+magick "$tmp/raw.png" -bordercolor none -border 1 -trim +repage "png32:$tmp/raw.png"
+
+if [ -n "$bleed" ]; then
+  # Full bleed: the artwork is cropped to cover the tile's own box, then cut to
+  # the tile outline (assemble clips it).
+  magick "$tmp/raw.png" -resize "${bw}x${bh}^" -gravity center -extent "${bw}x${bh}" +repage "png32:$tmp/art.png"
+  [ "$style" = tinted ] && tint "$tmp/art.png"
+  magick -size ${S}x${S} xc:none "$tmp/art.png" -geometry "+$bx+$by" -compose over -composite "png32:$tmp/art.png"
+  fill "$tile" "$tmp/fill.png"
+  assemble "$tmp/fill.png" "$tmp/art.png" 0
+  exit 0
+fi
+
+# Fitted into the middle 70% of the tile like Mint's own symbols, a touch above center.
+box=$(( bw * 70 / 100 ))
+magick "$tmp/raw.png" -resize "${box}x${box}" "png32:$tmp/art.png"
+[ -n "$silhouette" ] && magick "$tmp/art.png" -fill "$glyph" -colorize 100 "png32:$tmp/art.png"
+[ "$style" = tinted ] && [ -z "$silhouette" ] && tint "$tmp/art.png"
+magick -size ${S}x${S} xc:none "$tmp/art.png" -gravity center -geometry +0-$(( S / 100 )) -compose over -composite \
+  "png32:$tmp/art.png"
+
+fill "$tile" "$tmp/fill.png"
+assemble "$tmp/fill.png" "$tmp/art.png" 1

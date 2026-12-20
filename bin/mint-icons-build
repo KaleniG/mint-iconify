@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+# mint-icons-build: build an icon theme where every listed app has a Linux Mint
+# (Mint-Y) style icon, drawn with mint-iconify.
+#
+# usage: mint-icons-build [options] APP-LIST STAGING-DIR LIVE-DIR
+#
+#   --name NAME        theme name                         (default: Mint-Custom)
+#   --inherits LIST    comma-separated themes to fall back on
+#                      (default: Mint-Y,Adwaita,gnome,hicolor)
+#   --custom DIR       folder of custom artwork, one image per app named after
+#                      its icon name (vlc.png, firefox.svg...); wins over the
+#                      app's installed icon
+#   --sizes "LIST"     icon sizes to draw            (default: 16 22 24 32 48 64 96 256)
+#   --force            redraw everything, ignoring the cache
+#
+# APP-LIST has one app per line, fields separated by spaces ("-" = not set):
+#   name style tile glyph silhouette(0|1) bleed(0|1) recolor knockout mint-name
+# mint-name is the Mint-Y icon to restyle (the app's own name, or an alias).
+#
+# Each app gets its icon in one of these ways:
+#   - Mint-Y draws it (under its own name or mint-name): left to Mint-Y in style
+#     "original" (unless recolored), otherwise Mint's symbol is recoloured;
+#   - otherwise the app's own icon (or the custom one) is redrawn on a Mint tile.
+#
+# Speed: every drawn icon is cached in $XDG_CACHE_HOME/mint-icons under a hash
+# of everything it depends on (settings, source files, mint-iconify version), so
+# only new or changed apps are drawn again. When nothing changed at all the live
+# theme is left untouched. Misses are drawn at all sizes in parallel.
+#
+# The theme is built in STAGING-DIR and swapped into LIVE-DIR in one atomic
+# rename, because GNOME watches the live folder and caches what it sees.
+set -euo pipefail
+
+name="Mint-Custom" inherits="Mint-Y,Adwaita,gnome,hicolor" custom="" force=""
+sizes="16 22 24 32 48 64 96 256"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --name) name="$2"; shift 2 ;;
+    --inherits) inherits="$2"; shift 2 ;;
+    --custom) custom="$2"; shift 2 ;;
+    --sizes) sizes="$2"; shift 2 ;;
+    --force) force=1; shift ;;
+    -h|--help) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -*) echo "mint-icons-build: unknown option $1" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+[ $# -eq 3 ] || { echo "usage: mint-icons-build [options] APP-LIST STAGING-DIR LIVE-DIR (see --help)" >&2; exit 2; }
+applist="$1" staging="$2" live="$3"
+: "${MINT_Y:?MINT_Y must point at the Mint-Y icon theme}"
+
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/mint-icons"
+tool="$(readlink -f "$(command -v mint-iconify)")"
+exts="svg svgz png jpg jpeg webp gif bmp tif tiff ico avif heic xpm"
+IFS=: read -r -a dirs <<< "${XDG_DATA_HOME:-$HOME/.local/share}:${XDG_DATA_DIRS:-/run/current-system/sw/share}"
+
+tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+plan="$tmp/plan" used="$tmp/used"
+: > "$plan"; : > "$used"
+
+# ── Finding pictures ──────────────────────────────────────────────────────
+# The app's own icon: custom artwork first (so it always wins), then the
+# user's, the system's and Flatpak's icon folders.
+find_source() {
+  local e f
+  if [ -n "$custom" ]; then
+    for e in $exts; do
+      for f in "$custom/$1.$e" "$custom/$1.${e^^}"; do [ -f "$f" ] && { echo "$f"; return; }; done
+    done
+  fi
+  find_source_in "$1" "${dirs[@]}"
+}
+
+# Within the given folders: an SVG anywhere, else the largest PNG, else a pixmap.
+find_source_in() {
+  local name="$1" d f best="" bestsize=0 size
+  shift
+  for d in "$@"; do
+    for f in "$d"/icons/hicolor/scalable/apps/"$name".svg{,z}; do
+      [ -e "$f" ] && { echo "$f"; return; }
+    done
+    for f in "$d"/icons/hicolor/*/apps/"$name".png; do
+      [ -e "$f" ] || continue
+      size="${f%/apps/*}"; size="${size##*/}"; size="${size%%x*}"
+      [ "$size" -gt "$bestsize" ] 2>/dev/null && { best="$f"; bestsize="$size"; }
+    done
+  done
+  [ -n "$best" ] && { echo "$best"; return; }
+  for d in "$@"; do
+    for f in "$d"/pixmaps/"$name".{svg,png,xpm}; do [ -e "$f" ] && { echo "$f"; return; }; done
+  done
+  return 0  # nothing found: empty output, not a failure (set -e)
+}
+
+# Mint-Y's picture of an icon at size $2 if it has one, else its largest,
+# in any context (nemo is under places/).
+find_mint() {
+  local s f
+  for s in "$2" 256 256@2x 128@2x 128 96@2x 96 64@2x 64 48@2x 48; do
+    for f in "$MINT_Y"/*/"$s"/"$1".{png,svg}; do [ -e "$f" ] && { echo "$f"; return; }; done
+  done
+  return 0
+}
+
+# What identifies a source file's content without reading it: where it really
+# is, its size and its modification time (store paths never change in place).
+fingerprint() { printf '%s %s\n' "$(readlink -f "$1")" "$(stat -L -c '%s %Y' "$1")"; }
+
+# ── Pass 1: work out what each app needs and its cache key (cheap) ────────
+US=$'\x1f'  # separates the arguments / per-size sources inside a plan line
+while read -r app style tile glyph silhouette bleed recolor knockout mintname; do
+  [ -n "$app" ] || continue
+  mintsrc="$(find_mint "$mintname" 256)"
+  srcs=()
+  if [ -n "$mintsrc" ]; then
+    # Mint draws it: nothing to do in the original style unless recolored.
+    [ "$style" = original ] && [ "$recolor" = - ] && continue
+    args=(--mint)
+    [ "$recolor" = - ] || args+=(--recolor "$recolor")
+    # Taken at every size, so Mint's hand-drawn small sizes are used.
+    for s in $sizes; do srcs+=("$(find_mint "$mintname" "$s")"); done
+  else
+    src="$(find_source "$app")"
+    if [ -z "$src" ]; then echo "mint-icons: $app is not installed, skipped"; continue; fi
+    args=()
+    [ "$silhouette" = 1 ] && args+=(--silhouette)
+    [ "$bleed" = 1 ] && args+=(--bleed)
+    [ "$knockout" = - ] || args+=(--knockout "$knockout")
+    [ "$recolor" = - ] || echo "mint-icons: $app: recolor only works on Mint's own icons, ignored"
+    for s in $sizes; do srcs+=("$src"); done
+  fi
+  args+=(--style "$style")
+  [ "$tile" = - ] || args+=(--tile "$tile")
+  [ "$glyph" = - ] || args+=(--glyph "$glyph")
+
+  key="$( {
+    printf '%s\n' "$tool" "$MINT_Y" "$sizes" "${args[@]}"
+    for f in "${srcs[@]}"; do fingerprint "$f"; done
+  } | sha256sum | cut -c1-32 )"
+  printf '%s\t%s\t%s\t%s\n' "$key" "$app" \
+    "$(IFS="$US"; echo "${args[*]}")" "$(IFS="$US"; echo "${srcs[*]}")" >> "$plan"
+done < "$applist"
+
+# Nothing changed since the live theme was built: leave it alone, so GNOME
+# doesn't reload every icon at each login.
+stamp="$( { cut -f1,2 "$plan"; printf '%s\n' "$name" "$inherits" "$sizes"; } | sha256sum | cut -c1-32 )"
+if [ -z "$force" ] && [ -f "$live/.stamp" ] && [ "$(cat "$live/.stamp")" = "$stamp" ]; then
+  echo "mint-icons: $live is up to date"
+  exit 0
+fi
+
+# ── Pass 2: draw what isn't cached, assemble the theme ────────────────────
+rm -rf "$staging"
+for s in $sizes; do mkdir -p "$staging/apps/$s"; done
+mkdir -p "$cache"
+
+while IFS=$'\t' read -r key app argstr srcstr; do
+  IFS="$US" read -r -a args <<< "$argstr"
+  IFS="$US" read -r -a srcs <<< "$srcstr"
+  if [ -n "$force" ] || [ ! -e "$cache/$key/.done" ]; then
+    rm -rf "${cache:?}/$key"; mkdir -p "$cache/$key"
+    # All sizes at once; one thread each, so they don't fight over the cores.
+    pids=() i=0
+    for s in $sizes; do
+      MAGICK_THREAD_LIMIT=1 mint-iconify "${args[@]}" "${srcs[$i]}" "$cache/$key/$s.png" "$s" < /dev/null &
+      pids+=("$!"); i=$((i + 1))
+    done
+    for p in "${pids[@]}"; do wait "$p"; done
+    touch "$cache/$key/.done"
+    echo "mint-icons: $app drawn from ${srcs[0]}"
+  fi
+  for s in $sizes; do cp "$cache/$key/$s.png" "$staging/apps/$s/$app.png"; done
+  echo "$key" >> "$used"
+done < "$plan"
+
+# Drop cached drawings nothing uses any more (removed apps, old settings).
+for d in "$cache"/*; do
+  [ -e "$d" ] || continue
+  grep -qxF "$(basename "$d")" "$used" || rm -rf "$d"
+done
+
+{
+  echo "[Icon Theme]"
+  echo "Name=$name"
+  echo "Comment=Mint-Y plus your apps redrawn in its style"
+  echo "Inherits=$inherits"
+  printf 'Directories='; for s in $sizes; do printf 'apps/%s,' "$s"; done; echo
+  for s in $sizes; do printf '\n[apps/%s]\nSize=%s\nContext=Applications\nType=Fixed\n' "$s" "$s"; done
+} > "$staging/index.theme"
+echo "$stamp" > "$staging/.stamp"
+
+# Go live in one atomic swap, then throw the previous theme away.
+if [ -e "$live" ]; then
+  mv --exchange -T "$staging" "$live"
+  rm -rf "$staging"
+else
+  mkdir -p "$(dirname "$live")"
+  mv -T "$staging" "$live"
+fi
+# Bump the mtimes so GTK's icon lookup notices the new theme right away.
+touch "$live" "$(dirname "$live")"
+echo "mint-icons: $live updated"
