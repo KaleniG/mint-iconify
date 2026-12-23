@@ -1,7 +1,7 @@
 {
   description = "mint-iconify: redraw any app icon in the Linux Mint (Mint-Y) style";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 
   outputs = { self, nixpkgs }:
     let
